@@ -1,0 +1,30 @@
+# All-in-one stack for playing with other people without a cloud deploy (LAN or an https tunnel).
+#   docker compose -f docker-compose.play.yml --env-file .env up -d --build
+# To share via Docker Hub: set REGISTRY in .env, then `build` + `push`; others only need this file, nginx.play.conf and .env.
+services:
+
+  api:
+    image: ${REGISTRY:-quizbuzzer}/quiz-api:latest
+    build: ../backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      ADMIN_USERNAME: ${ADMIN_USERNAME}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      ALLOWED_ORIGIN: http://localhost # same-origin requests are always accepted; this only feeds CORS
+      COOKIE_INSECURE: ${COOKIE_INSECURE:-true}
+
+  web:
+    image: ${REGISTRY:-quizbuzzer}/quiz-web:latest
+    build: ../frontend
+    restart: unless-stopped
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on: [api, web]
+    volumes:
+      - ./nginx.play.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${HTTP_PORT:-80}:80"

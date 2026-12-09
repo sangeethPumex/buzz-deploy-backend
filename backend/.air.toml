@@ -1,0 +1,8 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/main.exe ./cmd/server"
+  entrypoint = ["./tmp/main.exe"]
+  include_ext = ["go", "sql"]
+  exclude_dir = ["tmp"]
