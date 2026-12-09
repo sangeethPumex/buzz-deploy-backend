@@ -68,7 +68,7 @@ func main() {
 	h := hub.New(st)
 	h.Load(teams, settings)
 
-	handler, err := apphttp.New(h, st, auth.New(user, pass, secret, os.Getenv("COOKIE_INSECURE") == "true"), origin)
+	handler, err := apphttp.New(h, st, auth.New(user, pass, secret), origin)
 	if err != nil {
 		log.Fatal(err)
 	}

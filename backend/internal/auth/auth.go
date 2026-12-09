@@ -1,4 +1,4 @@
-// Package auth implements env-credential admin login with a JWT in an HttpOnly cookie.
+// Package auth implements env-credential admin login with a signed JWT sent as a bearer token.
 // set
 package auth
 
@@ -15,21 +15,19 @@ import (
 )
 
 const (
-	CookieName = "admin_token"
-	tokenTTL   = 12 * time.Hour
+	tokenTTL = 12 * time.Hour
 )
 
 type Auth struct {
 	user, pass [32]byte
 	secret     []byte
-	insecure   bool // plain-http LAN play: Secure/SameSite=None cookies would be dropped
 	mu         sync.Mutex
 	attempts   map[string][]time.Time
 }
 
-func New(username, password, secret string, insecureCookie bool) *Auth {
+func New(username, password, secret string) *Auth {
 	return &Auth{user: sha256.Sum256([]byte(username)), pass: sha256.Sum256([]byte(password)),
-		secret: []byte(secret), insecure: insecureCookie, attempts: map[string][]time.Time{}}
+		secret: []byte(secret), attempts: map[string][]time.Time{}}
 }
 
 // allow permits 5 login attempts per minute per IP.
@@ -75,38 +73,14 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "server error", http.StatusInternalServerError)
 		return
 	}
-	c := &http.Cookie{Name: CookieName, Value: tok, Path: "/", MaxAge: int(tokenTTL.Seconds()),
-		HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode}
-	if a.insecure { // only for same-origin deployments behind the bundled proxy
-		c.Secure, c.SameSite = false, http.SameSiteLaxMode
-	}
-	http.SetCookie(w, c)
-	// Also returned in the body: mobile browsers drop the cross-site cookie, so the SPA sends it as a bearer token.
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"token": tok})
-}
-
-// Logout expires the cookie (HttpOnly, so only the server can). The bearer token is dropped client-side.
-func (a *Auth) Logout(w http.ResponseWriter, _ *http.Request) {
-	c := &http.Cookie{Name: CookieName, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode}
-	if a.insecure {
-		c.Secure, c.SameSite = false, http.SameSiteLaxMode
-	}
-	http.SetCookie(w, c)
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *Auth) Valid(r *http.Request) bool {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if tok == "" {
 		tok = r.URL.Query().Get("auth") // browsers cannot set headers on a WebSocket
-	}
-	if tok == "" {
-		c, err := r.Cookie(CookieName)
-		if err != nil {
-			return false
-		}
-		tok = c.Value
 	}
 	t, err := jwt.Parse(tok, func(*jwt.Token) (any, error) { return a.secret, nil }, jwt.WithValidMethods([]string{"HS256"}))
 	return err == nil && t.Valid

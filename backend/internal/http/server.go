@@ -38,7 +38,6 @@ func New(h *hub.Hub, st *store.Store, a *auth.Auth, allowedOrigin string) (http.
 	r.Get("/ws", s.ws)
 	r.Route("/api/admin", func(r chi.Router) {
 		r.Post("/login", a.Login)
-		r.Post("/logout", a.Logout)
 		r.Group(func(r chi.Router) {
 			r.Use(a.Require)
 			r.Get("/me", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }) // auth probe for the admin UI
