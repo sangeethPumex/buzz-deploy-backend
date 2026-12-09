@@ -326,3 +326,37 @@ func TestGameSavedWhenEnded(t *testing.T) {
 		t.Fatalf("unexpected game records: %+v", fs.games)
 	}
 }
+
+func TestLateBuzzesQueueInOrderAndPassNext(t *testing.T) {
+	h, admin := newGame(t, 5, 10)
+	a, _ := joinTeam(t, h, "A")
+	b, _ := joinTeam(t, h, "B")
+	c, _ := joinTeam(t, h, "C")
+	send(h, admin, "start", nil)
+	waitPhase(t, h, Armed)
+	send(h, b, "buzz", nil) // winner
+	send(h, c, "buzz", nil)
+	send(h, a, "buzz", nil)
+	send(h, c, "buzz", nil) // duplicate ignored
+	h.mu.Lock()
+	if h.buzzed != "team-2" || len(h.queue) != 2 || h.queue[0] != "team-3" || h.queue[1] != "team-1" {
+		t.Fatalf("bad order: winner=%s queue=%v", h.buzzed, h.queue)
+	}
+	h.mu.Unlock()
+	send(h, admin, "pass_next", nil) // not judged yet: rejected
+	if h.phaseNow() != Buzzed {
+		t.Fatal("pass_next must be rejected before a wrong judgement")
+	}
+	send(h, admin, "judge", map[string]any{"correct": false})
+	send(h, admin, "pass_next", nil)
+	h.mu.Lock()
+	if h.phase != Buzzed || h.buzzed != "team-3" || len(h.queue) != 1 {
+		t.Fatalf("want C answering with A waiting, got phase=%s buzzed=%s queue=%v", h.phase, h.buzzed, h.queue)
+	}
+	h.mu.Unlock()
+	send(h, admin, "judge", map[string]any{"correct": true})
+	send(h, admin, "pass_next", nil) // correct: no passing
+	if h.phaseNow() != Judged {
+		t.Fatal("must stay judged after a correct answer")
+	}
+}

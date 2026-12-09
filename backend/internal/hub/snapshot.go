@@ -39,6 +39,7 @@ type Snapshot struct {
 	TeamCount  int             `json:"team_count"`
 	Question   *PublicQuestion `json:"question"`
 	Buzzed     *ScoreRow       `json:"buzzed"`
+	Queue      []ScoreRow      `json:"queue"` // teams waiting behind the current answerer
 	LastJudge  *judgeResult    `json:"last_judge"`
 	Reveal     map[string]any  `json:"reveal"`
 	Scoreboard []ScoreRow      `json:"scoreboard"`
@@ -100,7 +101,12 @@ func (h *Hub) scoreboard() []ScoreRow {
 func (h *Hub) snapshot(c *Client) Snapshot {
 	s := Snapshot{
 		Phase: h.phase, Settings: h.settings, TeamCount: len(h.teams),
-		Question: h.publicQuestion(), LastJudge: h.lastJudge, Scoreboard: h.scoreboard(),
+		Question: h.publicQuestion(), LastJudge: h.lastJudge, Scoreboard: h.scoreboard(), Queue: []ScoreRow{},
+	}
+	for _, id := range h.queue {
+		if t := h.teams[id]; t != nil {
+			s.Queue = append(s.Queue, ScoreRow{t.ID, t.Name, t.Score})
+		}
 	}
 	if t := h.teams[h.buzzed]; t != nil {
 		s.Buzzed = &ScoreRow{t.ID, t.Name, t.Score}

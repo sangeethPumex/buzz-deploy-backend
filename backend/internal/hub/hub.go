@@ -79,6 +79,7 @@ type Hub struct {
 	cur       *quiz.Question
 	lastOrder int
 	buzzed    string
+	queue     []string // teams that buzzed after the winner, in server arrival order
 	lockout   map[string]time.Time
 	answered  map[string]bool
 	revealed  bool
@@ -269,6 +270,8 @@ func (h *Hub) adminMsg(m Msg) error {
 		return h.judge(d.Correct)
 	case "reopen_buzzer":
 		return h.reopen()
+	case "pass_next":
+		return h.passNext()
 	case "reveal":
 		if h.cur == nil {
 			return errors.New("no active question")
@@ -349,7 +352,7 @@ func (h *Hub) next() error {
 		}
 	}
 	h.stopTimer()
-	h.buzzed, h.revealed, h.lastJudge = "", false, nil
+	h.buzzed, h.queue, h.revealed, h.lastJudge = "", nil, false, nil
 	h.lockout, h.answered = map[string]time.Time{}, map[string]bool{}
 	if q == nil {
 		if h.lastOrder == math.MinInt {
@@ -404,6 +407,17 @@ func (h *Hub) buzz(teamID string) {
 		h.queueLog(quiz.BuzzLog{QuestionID: h.cur.ID, TeamID: teamID, Kind: "buzz"})
 		h.broadcast(enc("buzzed", map[string]string{"team_id": teamID, "name": h.teams[teamID].Name}))
 		h.pushState()
+	case Buzzed, Judged:
+		// Late buzzes wait in line behind the current answerer; server arrival order is the line order.
+		if h.phase == Judged && (h.lastJudge == nil || h.lastJudge.Correct) {
+			return
+		}
+		if teamID == h.buzzed || h.queued(teamID) || now.Before(h.lockout[teamID]) {
+			return
+		}
+		h.queue = append(h.queue, teamID)
+		h.queueLog(quiz.BuzzLog{QuestionID: h.cur.ID, TeamID: teamID, Kind: "buzz"})
+		h.pushState()
 	case Pending:
 		p := h.settings.FalseStartPenaltyMS
 		if p <= 0 || now.Before(h.lockout[teamID]) {
@@ -414,6 +428,41 @@ func (h *Hub) buzz(teamID string) {
 		h.broadcast(enc("false_start", map[string]any{"team_id": teamID, "name": h.teams[teamID].Name, "penalty_ms": p}))
 		h.pushState()
 	}
+}
+
+func (h *Hub) queued(id string) bool {
+	for _, q := range h.queue {
+		if q == id {
+			return true
+		}
+	}
+	return false
+}
+
+// promote makes the first still-eligible queued team the current answerer. False when none is left.
+func (h *Hub) promote() bool {
+	for len(h.queue) > 0 {
+		id := h.queue[0]
+		h.queue = h.queue[1:]
+		if t := h.teams[id]; t != nil && !h.answered[id] {
+			h.phase, h.buzzed, h.lastJudge = Buzzed, id, nil
+			h.broadcast(enc("buzzed", map[string]string{"team_id": id, "name": t.Name}))
+			return true
+		}
+	}
+	return false
+}
+
+// passNext hands the question to the next team in line after a wrong answer.
+func (h *Hub) passNext() error {
+	if h.phase != Judged || h.lastJudge == nil || h.lastJudge.Correct {
+		return errors.New("can only pass after a wrong answer")
+	}
+	if !h.promote() {
+		return errors.New("no other team has buzzed")
+	}
+	h.pushState()
+	return nil
 }
 
 func (h *Hub) judge(correct bool) error {
@@ -442,7 +491,7 @@ func (h *Hub) judge(correct bool) error {
 	h.queueLog(quiz.BuzzLog{QuestionID: h.cur.ID, TeamID: t.ID, Kind: "buzz", Result: res})
 	h.broadcast(enc("judged", h.lastJudge))
 	h.broadcast(enc("scoreboard", h.scoreboard()))
-	if !correct && h.settings.ReopenAfterWrong {
+	if !correct && h.settings.ReopenAfterWrong && len(h.queue) == 0 {
 		_ = h.reopen() // no-op error when nobody is left
 	}
 	h.pushState()
@@ -457,7 +506,7 @@ func (h *Hub) reopen() error {
 		return errors.New("no teams left to answer")
 	}
 	h.stopTimer()
-	h.phase, h.buzzed, h.lastJudge = Armed, "", nil
+	h.phase, h.buzzed, h.queue, h.lastJudge = Armed, "", nil, nil
 	h.broadcast(enc("armed", nil))
 	h.pushState()
 	return nil
@@ -494,7 +543,13 @@ func (h *Hub) removeTeam(id string) error {
 		h.drop(c)
 		c.Close()
 	}
-	if h.buzzed == id && h.phase == Buzzed {
+	for i, q := range h.queue {
+		if q == id {
+			h.queue = append(h.queue[:i], h.queue[i+1:]...)
+			break
+		}
+	}
+	if h.buzzed == id && h.phase == Buzzed && !h.promote() {
 		h.phase, h.buzzed = Armed, ""
 		h.broadcast(enc("armed", nil))
 	}
@@ -513,7 +568,7 @@ func (h *Hub) reset() error {
 	for _, t := range h.teams {
 		t.Score = 0
 	}
-	h.phase, h.cur, h.lastOrder, h.buzzed, h.revealed, h.lastJudge = Lobby, nil, math.MinInt, "", false, nil
+	h.phase, h.cur, h.lastOrder, h.buzzed, h.queue, h.revealed, h.lastJudge = Lobby, nil, math.MinInt, "", nil, false, nil
 	h.lockout, h.answered = map[string]time.Time{}, map[string]bool{}
 	h.pushState()
 	return nil
