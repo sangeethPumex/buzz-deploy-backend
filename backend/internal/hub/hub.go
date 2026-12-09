@@ -180,6 +180,12 @@ func (h *Hub) adminMsg(m Msg) error {
 		h.pushState()
 	case "remove_team":
 		return h.removeTeam(d.TeamID)
+	case "remove_all_teams":
+		for id := range h.teams { // reuses removeTeam; stops at the first DB error
+			if err := h.removeTeam(id); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

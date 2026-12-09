@@ -52,7 +52,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			hd := w.Header()
 			hd.Set("Access-Control-Allow-Origin", s.allowedOrigin)
 			hd.Set("Access-Control-Allow-Credentials", "true")
-			hd.Set("Access-Control-Allow-Headers", "Content-Type")
+			hd.Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 			hd.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			hd.Add("Vary", "Origin")
 		}

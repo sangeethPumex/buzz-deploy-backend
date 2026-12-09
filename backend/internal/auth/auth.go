@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,15 +81,24 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 		c.Secure, c.SameSite = false, http.SameSiteLaxMode
 	}
 	http.SetCookie(w, c)
-	w.WriteHeader(http.StatusNoContent)
+	// Also returned in the body: mobile browsers drop the cross-site cookie, so the SPA sends it as a bearer token.
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"token": tok})
 }
 
 func (a *Auth) Valid(r *http.Request) bool {
-	c, err := r.Cookie(CookieName)
-	if err != nil {
-		return false
+	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if tok == "" {
+		tok = r.URL.Query().Get("auth") // browsers cannot set headers on a WebSocket
 	}
-	t, err := jwt.Parse(c.Value, func(*jwt.Token) (any, error) { return a.secret, nil }, jwt.WithValidMethods([]string{"HS256"}))
+	if tok == "" {
+		c, err := r.Cookie(CookieName)
+		if err != nil {
+			return false
+		}
+		tok = c.Value
+	}
+	t, err := jwt.Parse(tok, func(*jwt.Token) (any, error) { return a.secret, nil }, jwt.WithValidMethods([]string{"HS256"}))
 	return err == nil && t.Valid
 }
 
