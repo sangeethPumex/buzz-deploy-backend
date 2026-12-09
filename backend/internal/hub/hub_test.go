@@ -7,16 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"quizbuzzer/internal/quiz"
 )
 
 type fakeStore struct {
-	mu    sync.Mutex
-	n     int
-	logs  []quiz.BuzzLog
-	games []quiz.GameRecord
+	mu sync.Mutex
+	n  int
 }
 
 func (f *fakeStore) InsertTeam(_ context.Context, t *quiz.Team) error {
@@ -27,22 +24,7 @@ func (f *fakeStore) InsertTeam(_ context.Context, t *quiz.Team) error {
 	return nil
 }
 func (f *fakeStore) DeleteTeam(context.Context, string) error          { return nil }
-func (f *fakeStore) SetScore(context.Context, string, int) error       { return nil }
-func (f *fakeStore) ResetScores(context.Context) error                 { return nil }
 func (f *fakeStore) SaveSettings(context.Context, quiz.Settings) error { return nil }
-func (f *fakeStore) LogBuzz(_ context.Context, e quiz.BuzzLog) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.logs = append(f.logs, e)
-	return nil
-}
-
-func (f *fakeStore) SaveGame(_ context.Context, g quiz.GameRecord) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.games = append(f.games, g)
-	return nil
-}
 
 type testClient struct {
 	*Client
@@ -51,33 +33,31 @@ type testClient struct {
 
 func newClient(role Role) *testClient {
 	tc := &testClient{}
-	tc.Client = &Client{Role: role, Send: make(chan []byte, 256), Close: func() { tc.closed.Store(true) }}
+	tc.Client = &Client{Role: role, Send: make(chan []byte, 1024), Close: func() { tc.closed.Store(true) }}
 	return tc
 }
 
-// messages drains everything queued for the client.
-func (c *testClient) messages() []Msg {
-	var out []Msg
+// last returns the newest state snapshot queued for the client.
+func (c *testClient) last(t *testing.T) Snapshot {
+	t.Helper()
+	var s Snapshot
+	found := false
 	for {
 		select {
 		case b := <-c.Send:
 			var m Msg
 			_ = json.Unmarshal(b, &m)
-			out = append(out, m)
+			if m.Type == "state" {
+				s, found = Snapshot{}, true
+				_ = json.Unmarshal(m.Data, &s)
+			}
 		default:
-			return out
+			if !found {
+				t.Fatal("no state message received")
+			}
+			return s
 		}
 	}
-}
-
-func count(ms []Msg, typ string) int {
-	n := 0
-	for _, m := range ms {
-		if m.Type == typ {
-			n++
-		}
-	}
-	return n
 }
 
 func send(h *Hub, c *testClient, typ string, data any) {
@@ -85,308 +65,194 @@ func send(h *Hub, c *testClient, typ string, data any) {
 	h.Handle(c.Client, b)
 }
 
-func (h *Hub) phaseNow() Phase { h.mu.Lock(); defer h.mu.Unlock(); return h.phase }
-
-func newGame(t *testing.T, maxTeams, armMS int) (*Hub, *testClient) {
-	t.Helper()
+func newHub(slots int) (*Hub, *testClient) {
 	h := New(&fakeStore{})
-	three := 1
-	h.Load(nil, []quiz.Question{
-		{ID: "q1", Type: "mcq", Body: "?", Options: []string{"a", "b"}, CorrectIndex: &three, Points: 10, ArmDelayMS: armMS, OrderNo: 1},
-		{ID: "q2", Type: "text", Body: "second", Points: 5, ArmDelayMS: armMS, OrderNo: 2},
-	}, quiz.Settings{MaxTeams: maxTeams, FalseStartPenaltyMS: 200, WrongPenalty: 3})
+	h.Load(nil, quiz.Settings{MaxTeams: slots})
 	admin := newClient(RoleAdmin)
 	h.Connect(admin.Client, "")
 	return h, admin
 }
 
-func joinTeam(t *testing.T, h *Hub, name string) (*testClient, string) {
+func join(t *testing.T, h *Hub, name string) (*testClient, string, error) {
 	t.Helper()
 	c := newClient(RoleTeam)
 	h.Connect(c.Client, "")
-	send(h, c, "register", map[string]any{"name": name, "members": []string{"x"}})
-	for _, m := range c.messages() {
-		if m.Type == "registered" {
-			var d struct{ Token string }
-			_ = json.Unmarshal(m.Data, &d)
-			return c, d.Token
-		}
-	}
-	t.Fatalf("team %q failed to register", name)
-	return nil, ""
-}
-
-func waitPhase(t *testing.T, h *Hub, p Phase) {
-	t.Helper()
-	for i := 0; i < 200; i++ {
-		if h.phaseNow() == p {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("phase never became %s (is %s)", p, h.phaseNow())
-}
-
-func TestFirstBuzzWinsConcurrent(t *testing.T) {
-	h, admin := newGame(t, 30, 20)
-	var teams []*testClient
-	for i := 0; i < 25; i++ {
-		c, _ := joinTeam(t, h, fmt.Sprintf("team%d", i))
-		teams = append(teams, c)
-	}
-	send(h, admin, "start", nil)
-	waitPhase(t, h, Armed)
-	for _, c := range teams {
-		c.messages()
-	}
-
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for _, c := range teams {
-		wg.Add(1)
-		go func(c *testClient) {
-			defer wg.Done()
-			<-start
-			send(h, c, "buzz", nil)
-		}(c)
-	}
-	close(start)
-	wg.Wait()
-
-	winner := ""
-	for _, c := range teams {
-		ms := c.messages()
-		if n := count(ms, "buzzed"); n != 1 {
-			t.Fatalf("each client must see exactly one buzzed event, got %d", n)
-		}
-		for _, m := range ms {
-			if m.Type == "buzzed" {
-				var d struct {
-					TeamID string `json:"team_id"`
-				}
+	send(h, c, "register", map[string]any{"name": name})
+	for {
+		select {
+		case b := <-c.Send:
+			var m Msg
+			_ = json.Unmarshal(b, &m)
+			switch m.Type {
+			case "registered":
+				var d struct{ Token string }
 				_ = json.Unmarshal(m.Data, &d)
-				if winner != "" && winner != d.TeamID {
-					t.Fatalf("clients disagree on winner: %s vs %s", winner, d.TeamID)
-				}
-				winner = d.TeamID
+				return c, d.Token, nil
+			case "error":
+				var d struct{ Message string }
+				_ = json.Unmarshal(m.Data, &d)
+				return nil, "", fmt.Errorf("%s", d.Message)
 			}
+		default:
+			t.Fatalf("no reply registering %q", name)
 		}
 	}
-	if h.phaseNow() != Buzzed {
-		t.Fatalf("phase = %s, want BUZZED", h.phaseNow())
-	}
 }
 
-func TestArmingDelayAndFalseStart(t *testing.T) {
-	h, admin := newGame(t, 5, 150)
-	early, _ := joinTeam(t, h, "Early")
-	other, _ := joinTeam(t, h, "Other")
-	send(h, admin, "start", nil)
-
-	if h.phaseNow() != Pending {
-		t.Fatalf("want PENDING right after start, got %s", h.phaseNow())
+func mustJoin(t *testing.T, h *Hub, name string) *testClient {
+	t.Helper()
+	c, _, err := join(t, h, name)
+	if err != nil {
+		t.Fatalf("join %q: %v", name, err)
 	}
-	early.messages()
-	send(h, early, "buzz", nil) // before armed -> false start, must not win
-	if h.phaseNow() != Pending {
-		t.Fatal("a pending buzz must not win")
-	}
-	if count(early.messages(), "false_start") != 1 {
-		t.Fatal("expected a false_start broadcast")
-	}
-	waitPhase(t, h, Armed)
-
-	send(h, early, "buzz", nil) // still locked out (200ms penalty > remaining time)
-	if h.phaseNow() != Armed {
-		t.Fatal("locked-out team must not be able to buzz")
-	}
-	send(h, other, "buzz", nil)
-	if h.phaseNow() != Buzzed {
-		t.Fatalf("other team should win, phase=%s", h.phaseNow())
-	}
+	return c
 }
 
-func TestJudgeWrongReopenExcludesAnswered(t *testing.T) {
-	h, admin := newGame(t, 5, 10)
-	a, _ := joinTeam(t, h, "A")
-	b, _ := joinTeam(t, h, "B")
-	send(h, admin, "start", nil)
-	waitPhase(t, h, Armed)
-	send(h, a, "buzz", nil)
-	send(h, admin, "judge", map[string]any{"correct": false})
-	send(h, admin, "reopen_buzzer", nil)
-	if h.phaseNow() != Armed {
-		t.Fatalf("want ARMED after reopen, got %s", h.phaseNow())
-	}
-	send(h, a, "buzz", nil) // already answered
-	if h.phaseNow() != Armed {
-		t.Fatal("team that answered wrong must stay excluded")
-	}
+func TestBuzzOrderIsArrivalOrderAndOncePerTeam(t *testing.T) {
+	h, admin := newHub(5)
+	a, b, c := mustJoin(t, h, "A"), mustJoin(t, h, "B"), mustJoin(t, h, "C")
 	send(h, b, "buzz", nil)
-	send(h, admin, "judge", map[string]any{"correct": true})
+	send(h, c, "buzz", nil)
+	send(h, b, "buzz", nil) // second press ignored
+	send(h, a, "buzz", nil)
+	s := admin.last(t)
+	if len(s.Order) != 3 || s.Order[0].Name != "B" || s.Order[1].Name != "C" || s.Order[2].Name != "A" {
+		t.Fatalf("wrong order: %+v", s.Order)
+	}
+	if s.Order[0].GapMS != 0 || s.Order[1].GapMS < 0 || s.Order[2].GapMS < s.Order[1].GapMS {
+		t.Fatalf("gaps must grow with arrival: %+v", s.Order)
+	}
+	if y := a.last(t).You; y == nil || !y.Buzzed || y.Pos != 3 {
+		t.Fatalf("team A should see itself in 3rd place: %+v", y)
+	}
+}
+
+func TestConcurrentBuzzesEachRecordedOnce(t *testing.T) {
+	h, admin := newHub(40)
+	var cs []*testClient
+	for i := 0; i < 40; i++ {
+		const letters = "abcdefghjkmnopqrstuvwxyz" // no i or l: those fold together by design
+		cs = append(cs, mustJoin(t, h, fmt.Sprintf("Team %c%c", letters[i%24], letters[i/24])))
+	}
+	var wg sync.WaitGroup
+	for _, c := range cs {
+		wg.Add(2)
+		for j := 0; j < 2; j++ {
+			go func() { defer wg.Done(); send(h, c, "buzz", nil) }()
+		}
+	}
+	wg.Wait()
+	s := admin.last(t)
+	seen := map[string]bool{}
+	for _, e := range s.Order {
+		if seen[e.ID] {
+			t.Fatalf("team %s listed twice", e.Name)
+		}
+		seen[e.ID] = true
+	}
+	if len(s.Order) != 40 {
+		t.Fatalf("want 40 buzzes, got %d", len(s.Order))
+	}
+}
+
+func TestResetBuzzerStartsNewRound(t *testing.T) {
+	h, admin := newHub(5)
+	a := mustJoin(t, h, "A")
+	send(h, a, "buzz", nil)
+	send(h, admin, "reset_buzzer", nil)
+	s := admin.last(t)
+	if len(s.Order) != 0 || s.Round != 2 {
+		t.Fatalf("reset should clear the order: %+v", s)
+	}
+	send(h, a, "buzz", nil)
+	if len(admin.last(t).Order) != 1 {
+		t.Fatal("team must be able to buzz again after reset")
+	}
+	send(h, a, "reset_buzzer", nil) // wrong role: ignored
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.teams["team-1"].Score != -3 || h.teams["team-2"].Score != 10 {
-		t.Fatalf("scores wrong: %d %d", h.teams["team-1"].Score, h.teams["team-2"].Score)
+	if len(h.order) != 1 || h.round != 2 {
+		t.Fatal("only the admin may reset")
+	}
+}
+
+func TestDuplicateTeamNamesIncludingLookalikes(t *testing.T) {
+	h, _ := newHub(20)
+	mustJoin(t, h, "Team A")
+	for _, dup := range []string{"team a", "TEAM A", "  Team   A ", "TeamA", "Team-A", "team_a.", "T e a m A"} {
+		if _, _, err := join(t, h, dup); err == nil {
+			t.Fatalf("%q must be rejected as a duplicate of 'Team A'", dup)
+		}
+	}
+	mustJoin(t, h, "Team 1")
+	for _, dup := range []string{"Team I", "team l", "TEAM 1"} {
+		if _, _, err := join(t, h, dup); err == nil {
+			t.Fatalf("%q must be rejected as a lookalike of 'Team 1'", dup)
+		}
+	}
+	mustJoin(t, h, "Team B") // genuinely different
+	if _, _, err := join(t, h, "  ...  "); err == nil {
+		t.Fatal("a name with no letters or digits must be rejected")
+	}
+}
+
+func TestSlotsFillFreeAndReuse(t *testing.T) {
+	h, admin := newHub(2)
+	a, b := mustJoin(t, h, "A"), mustJoin(t, h, "B")
+	if a.last(t).You.Slot != 1 || b.last(t).You.Slot != 2 {
+		t.Fatal("slots must be handed out in order")
+	}
+	if _, _, err := join(t, h, "C"); err == nil {
+		t.Fatal("registration must close when all slots are taken")
+	}
+	send(h, admin, "set_max_teams", map[string]any{"max": 3})
+	c := mustJoin(t, h, "C")
+	if c.last(t).You.Slot != 3 {
+		t.Fatal("new slot should be usable right away")
+	}
+	send(h, admin, "set_max_teams", map[string]any{"max": 2}) // slot 3 is used: refused
+	if admin.last(t).MaxTeams != 3 {
+		t.Fatal("cannot shrink below a slot that is in use")
+	}
+	send(h, admin, "remove_team", map[string]any{"team_id": "team-1"})
+	if !a.closed.Load() {
+		t.Fatal("removed team must be disconnected")
+	}
+	d := mustJoin(t, h, "D")
+	if d.last(t).You.Slot != 1 {
+		t.Fatal("a freed slot must be reused")
+	}
+}
+
+func TestRemovedTeamLeavesTheOrder(t *testing.T) {
+	h, admin := newHub(3)
+	a, b := mustJoin(t, h, "A"), mustJoin(t, h, "B")
+	send(h, a, "buzz", nil)
+	send(h, b, "buzz", nil)
+	send(h, admin, "remove_team", map[string]any{"team_id": "team-1"})
+	s := admin.last(t)
+	if len(s.Order) != 1 || s.Order[0].Name != "B" || s.Order[0].Pos != 1 {
+		t.Fatalf("order after removal: %+v", s.Order)
 	}
 }
 
 func TestReconnectToken(t *testing.T) {
-	h, _ := newGame(t, 5, 10)
-	first, token := joinTeam(t, h, "Reco")
-
-	second := newClient(RoleTeam)
-	h.Connect(second.Client, token)
-	if !first.closed.Load() {
-		t.Fatal("old connection should be replaced")
+	h, _ := newHub(3)
+	a, tok, err := join(t, h, "A")
+	if err != nil {
+		t.Fatal(err)
 	}
-	var snap struct{ You *You }
-	for _, m := range second.messages() {
-		if m.Type == "state" {
-			_ = json.Unmarshal(m.Data, &snap)
-		}
+	again := newClient(RoleTeam)
+	h.Connect(again.Client, tok)
+	if y := again.last(t).You; y == nil || y.Name != "A" || y.Slot != 1 {
+		t.Fatalf("token should restore the team: %+v", y)
 	}
-	if snap.You == nil || snap.You.Name != "Reco" {
-		t.Fatalf("reconnect should restore the team slot, got %+v", snap.You)
+	if !a.closed.Load() {
+		t.Fatal("the old connection must be replaced")
 	}
-
 	bad := newClient(RoleTeam)
-	h.Connect(bad.Client, "not-a-real-token")
-	for _, m := range bad.messages() {
-		if m.Type == "state" {
-			snap.You = nil
-			_ = json.Unmarshal(m.Data, &snap)
-			if snap.You != nil {
-				t.Fatal("invalid token must be treated as a new visitor")
-			}
-		}
-	}
-}
-
-func TestDuplicateNameAndMaxTeams(t *testing.T) {
-	h, _ := newGame(t, 2, 10)
-	joinTeam(t, h, "Red Team")
-
-	dup := newClient(RoleTeam)
-	h.Connect(dup.Client, "")
-	send(h, dup, "register", map[string]any{"name": "  red   TEAM ", "members": []string{"x"}})
-	if count(dup.messages(), "error") != 1 {
-		t.Fatal("case-insensitive duplicate name must be rejected")
-	}
-
-	joinTeam(t, h, "Blue")
-	full := newClient(RoleTeam)
-	h.Connect(full.Client, "")
-	send(h, full, "register", map[string]any{"name": "Green", "members": []string{"x"}})
-	if count(full.messages(), "error") != 1 {
-		t.Fatal("registration must close when max_teams is reached")
-	}
-}
-
-func TestAnswerNeverLeaksBeforeReveal(t *testing.T) {
-	h, admin := newGame(t, 5, 10)
-	team, _ := joinTeam(t, h, "Spy")
-	send(h, admin, "start", nil)
-	for _, m := range team.messages() {
-		if (m.Type == "question" || m.Type == "state") && (json.Valid(m.Data)) {
-			var d map[string]any
-			_ = json.Unmarshal(m.Data, &d)
-			if q, ok := d["question"].(map[string]any); ok {
-				if _, leak := q["correct_index"]; leak {
-					t.Fatal("correct_index leaked to team")
-				}
-			}
-			if _, leak := d["correct_index"]; leak {
-				t.Fatal("correct_index leaked to team")
-			}
-			if d["current"] != nil || d["reveal"] != nil {
-				t.Fatal("admin/reveal data leaked to team")
-			}
-		}
-	}
-}
-
-func TestGameSavedWhenEnded(t *testing.T) {
-	fs := &fakeStore{}
-	h := New(fs)
-	h.Load(nil, []quiz.Question{{ID: "q1", Type: "text", Body: "?", Points: 7, ArmDelayMS: 5, OrderNo: 1}}, quiz.Settings{MaxTeams: 3})
-	admin := newClient(RoleAdmin)
-	h.Connect(admin.Client, "")
-	a, _ := joinTeam(t, h, "Ace")
-	joinTeam(t, h, "Bob")
-	send(h, admin, "start", nil)
-	waitPhase(t, h, Armed)
-	send(h, a, "buzz", nil)
-	send(h, admin, "judge", map[string]any{"correct": true})
-	send(h, admin, "next", nil)       // no questions left -> ENDED
-	send(h, admin, "reset_game", nil) // must not save a second record
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if len(fs.games) != 1 || fs.games[0].Winner != "Ace" || !fs.games[0].Finished || fs.games[0].Results[0].Score != 7 {
-		t.Fatalf("unexpected game records: %+v", fs.games)
-	}
-}
-
-func TestLateBuzzesQueueInOrderAndPassNext(t *testing.T) {
-	h, admin := newGame(t, 5, 10)
-	a, _ := joinTeam(t, h, "A")
-	b, _ := joinTeam(t, h, "B")
-	c, _ := joinTeam(t, h, "C")
-	send(h, admin, "start", nil)
-	waitPhase(t, h, Armed)
-	send(h, b, "buzz", nil) // winner
-	send(h, c, "buzz", nil)
-	send(h, a, "buzz", nil)
-	send(h, c, "buzz", nil) // duplicate ignored
-	h.mu.Lock()
-	if h.buzzed != "team-2" || len(h.queue) != 2 || h.queue[0] != "team-3" || h.queue[1] != "team-1" {
-		t.Fatalf("bad order: winner=%s queue=%v", h.buzzed, h.queue)
-	}
-	h.mu.Unlock()
-	send(h, admin, "pass_next", nil) // not judged yet: rejected
-	if h.phaseNow() != Buzzed {
-		t.Fatal("pass_next must be rejected before a wrong judgement")
-	}
-	send(h, admin, "judge", map[string]any{"correct": false})
-	send(h, admin, "pass_next", nil)
-	h.mu.Lock()
-	if h.phase != Buzzed || h.buzzed != "team-3" || len(h.queue) != 1 {
-		t.Fatalf("want C answering with A waiting, got phase=%s buzzed=%s queue=%v", h.phase, h.buzzed, h.queue)
-	}
-	h.mu.Unlock()
-	send(h, admin, "judge", map[string]any{"correct": true})
-	send(h, admin, "pass_next", nil) // correct: no passing
-	if h.phaseNow() != Judged {
-		t.Fatal("must stay judged after a correct answer")
-	}
-}
-
-func TestEndGameShowsFinalScoresToEveryone(t *testing.T) {
-	h, admin := newGame(t, 5, 10)
-	a, _ := joinTeam(t, h, "A")
-	send(h, admin, "end_game", nil) // lobby: rejected
-	if h.phaseNow() != Lobby {
-		t.Fatal("cannot end a game that has not started")
-	}
-	send(h, admin, "start", nil)
-	waitPhase(t, h, Armed)
-	send(h, a, "buzz", nil)
-	send(h, admin, "judge", map[string]any{"correct": true})
-	a.messages()
-	send(h, admin, "end_game", nil)
-	if h.phaseNow() != Ended {
-		t.Fatalf("want ENDED, got %s", h.phaseNow())
-	}
-	var st struct {
-		Phase      Phase
-		Scoreboard []ScoreRow
-	}
-	for _, m := range a.messages() {
-		if m.Type == "state" {
-			_ = json.Unmarshal(m.Data, &st)
-		}
-	}
-	if st.Phase != Ended || len(st.Scoreboard) != 1 || st.Scoreboard[0].Score != 10 {
-		t.Fatalf("team did not receive final state: %+v", st)
+	h.Connect(bad.Client, "nope")
+	if bad.last(t).You != nil {
+		t.Fatal("invalid token must be treated as a new visitor")
 	}
 }

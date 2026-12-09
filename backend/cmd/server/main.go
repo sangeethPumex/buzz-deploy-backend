@@ -61,16 +61,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	qs, err := st.ListQuestions(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
 	settings, err := st.LoadSettings(ctx)
 	if err != nil {
 		log.Fatal(err)
 	}
 	h := hub.New(st)
-	h.Load(teams, qs, settings)
+	h.Load(teams, settings)
 
 	handler, err := apphttp.New(h, st, auth.New(user, pass, secret, os.Getenv("COOKIE_INSECURE") == "true"), origin)
 	if err != nil {

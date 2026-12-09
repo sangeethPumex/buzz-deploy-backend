@@ -31,3 +31,14 @@ func TestParseCSVErrors(t *testing.T) {
 		t.Fatal("missing type column must be rejected")
 	}
 }
+
+func TestNormNameFolds(t *testing.T) {
+	for _, s := range []string{"Team A", "team a", "TEAM-A", " team  a. "} {
+		if NormName(s) != NormName("Team A") {
+			t.Fatalf("%q should equal Team A", s)
+		}
+	}
+	if NormName("Team 1") != NormName("Team I") || NormName("Team B") == NormName("Team A") {
+		t.Fatal("lookalike folding wrong")
+	}
+}

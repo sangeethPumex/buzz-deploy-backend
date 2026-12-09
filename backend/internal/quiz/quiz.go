@@ -10,9 +10,10 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
-var ErrDuplicateName = errors.New("team name already taken")
+var ErrDuplicateName = errors.New("that team name is already taken (names are compared ignoring case, spaces and punctuation)")
 
 type Team struct {
 	ID        string
@@ -21,6 +22,7 @@ type Team struct {
 	Members   []string
 	Score     int
 	TokenHash string
+	Slot      int // in-memory slot number, not stored
 }
 
 type Question struct {
@@ -64,7 +66,24 @@ type TeamScore struct {
 	Score int    `json:"score"`
 }
 
-func NormName(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
+// lookalike folds characters people use to fake a different name ("Team 1" vs "Team I" vs "team l").
+var lookalike = map[rune]rune{'0': 'o', '1': 'l', 'i': 'l', '5': 's'}
+
+// NormName reduces a team name to a comparison key: lowercase letters and digits only,
+// so "Team A", "team a", "TEAMA" and "Team-A" are all the same name.
+func NormName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			continue
+		}
+		if f, ok := lookalike[r]; ok {
+			r = f
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 func (q *Question) Validate() error {
 	q.Body = strings.TrimSpace(q.Body)

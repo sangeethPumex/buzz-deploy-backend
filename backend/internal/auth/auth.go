@@ -1,5 +1,5 @@
 // Package auth implements env-credential admin login with a JWT in an HttpOnly cookie.
-//set
+// set
 package auth
 
 import (

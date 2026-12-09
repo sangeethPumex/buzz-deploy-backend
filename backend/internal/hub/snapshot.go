@@ -3,58 +3,45 @@ package hub
 import (
 	"encoding/json"
 	"sort"
-	"time"
-
-	"quizbuzzer/internal/quiz"
 )
 
-type PublicQuestion struct {
-	ID      string   `json:"id"`
-	Type    string   `json:"type"`
-	Body    string   `json:"body"`
-	Options []string `json:"options,omitempty"`
-	Points  int      `json:"points"`
-	Number  int      `json:"number"`
-	Total   int      `json:"total"`
+type TeamRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Slot int    `json:"slot"`
 }
 
-type ScoreRow struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Score int    `json:"score"`
+// BuzzEntry is one line of the round's buzz order. GapMS is how long after the first buzz it arrived at the server.
+type BuzzEntry struct {
+	Pos   int     `json:"pos"`
+	ID    string  `json:"id"`
+	Name  string  `json:"name"`
+	Slot  int     `json:"slot"`
+	GapMS float64 `json:"gap_ms"`
 }
 
 type You struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Members  []string `json:"members"`
-	Score    int      `json:"score"`
-	LockedMS int      `json:"locked_ms"` // remaining false-start lockout
-	Answered bool     `json:"answered"`  // already answered wrong on this question
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Slot   int    `json:"slot"`
+	Buzzed bool   `json:"buzzed"`
+	Pos    int    `json:"pos"` // 1-based place in this round's order, 0 if not buzzed yet
 }
 
 type Snapshot struct {
-	Phase      Phase           `json:"phase"`
-	Settings   quiz.Settings   `json:"settings"`
-	TeamCount  int             `json:"team_count"`
-	Question   *PublicQuestion `json:"question"`
-	Buzzed     *ScoreRow       `json:"buzzed"`
-	Queue      []ScoreRow      `json:"queue"` // teams waiting behind the current answerer
-	LastJudge  *judgeResult    `json:"last_judge"`
-	Reveal     map[string]any  `json:"reveal"`
-	Scoreboard []ScoreRow      `json:"scoreboard"`
-	You        *You            `json:"you"`
-	// Admin only:
-	Current   *quiz.Question  `json:"current,omitempty"`
-	Questions []quiz.Question `json:"questions,omitempty"`
+	MaxTeams  int         `json:"max_teams"`
+	TeamCount int         `json:"team_count"`
+	Round     int         `json:"round"`
+	Teams     []TeamRef   `json:"teams"`
+	Order     []BuzzEntry `json:"order"`
+	You       *You        `json:"you"`
 }
 
 type AdminTeam struct {
-	ID      string   `json:"id"`
-	Name    string   `json:"name"`
-	Members []string `json:"members"`
-	Score   int      `json:"score"`
-	Online  bool     `json:"online"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Slot   int    `json:"slot"`
+	Online bool   `json:"online"`
 }
 
 func enc(typ string, data any) []byte {
@@ -66,63 +53,29 @@ func enc(typ string, data any) []byte {
 	return b
 }
 
-func (h *Hub) publicQuestion() *PublicQuestion {
-	if h.cur == nil {
-		return nil
-	}
-	n := 0
-	for _, q := range h.questions {
-		if q.OrderNo <= h.cur.OrderNo {
-			n++
-		}
-	}
-	return &PublicQuestion{h.cur.ID, h.cur.Type, h.cur.Body, h.cur.Options, h.cur.Points, n, len(h.questions)}
-}
-
-// revealData is only ever produced after the admin reveals.
-func (h *Hub) revealData() map[string]any {
-	return map[string]any{"correct_index": h.cur.CorrectIndex, "answer": h.cur.Answer}
-}
-
-func (h *Hub) scoreboard() []ScoreRow {
-	rows := make([]ScoreRow, 0, len(h.teams))
-	for _, t := range h.teams {
-		rows = append(rows, ScoreRow{t.ID, t.Name, t.Score})
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Score != rows[j].Score {
-			return rows[i].Score > rows[j].Score
-		}
-		return rows[i].Name < rows[j].Name
-	})
-	return rows
-}
-
 func (h *Hub) snapshot(c *Client) Snapshot {
 	s := Snapshot{
-		Phase: h.phase, Settings: h.settings, TeamCount: len(h.teams),
-		Question: h.publicQuestion(), LastJudge: h.lastJudge, Scoreboard: h.scoreboard(), Queue: []ScoreRow{},
+		MaxTeams: h.settings.MaxTeams, TeamCount: len(h.teams), Round: h.round,
+		Teams: make([]TeamRef, 0, len(h.teams)), Order: make([]BuzzEntry, 0, len(h.order)),
 	}
-	for _, id := range h.queue {
-		if t := h.teams[id]; t != nil {
-			s.Queue = append(s.Queue, ScoreRow{t.ID, t.Name, t.Score})
+	for _, t := range h.teams {
+		s.Teams = append(s.Teams, TeamRef{t.ID, t.Name, t.Slot})
+	}
+	sort.Slice(s.Teams, func(i, j int) bool { return s.Teams[i].Slot < s.Teams[j].Slot })
+	for i, e := range h.order {
+		if t := h.teams[e.teamID]; t != nil {
+			gap := float64(e.at.Sub(h.order[0].at).Microseconds()) / 1000
+			s.Order = append(s.Order, BuzzEntry{i + 1, t.ID, t.Name, t.Slot, gap})
 		}
-	}
-	if t := h.teams[h.buzzed]; t != nil {
-		s.Buzzed = &ScoreRow{t.ID, t.Name, t.Score}
-	}
-	if h.revealed && h.cur != nil {
-		s.Reveal = h.revealData()
 	}
 	if t := h.teams[c.teamID]; t != nil {
-		y := &You{ID: t.ID, Name: t.Name, Members: t.Members, Score: t.Score, Answered: h.answered[t.ID]}
-		if d := time.Until(h.lockout[t.ID]); d > 0 {
-			y.LockedMS = int(d.Milliseconds())
+		y := &You{ID: t.ID, Name: t.Name, Slot: t.Slot}
+		for i, e := range h.order {
+			if e.teamID == t.ID {
+				y.Buzzed, y.Pos = true, i+1
+			}
 		}
 		s.You = y
-	}
-	if c.Role == RoleAdmin {
-		s.Current, s.Questions = h.cur, h.questions
 	}
 	return s
 }
@@ -146,9 +99,9 @@ func (h *Hub) pushTeams() {
 		if b == nil {
 			rows := make([]AdminTeam, 0, len(h.teams))
 			for _, t := range h.teams {
-				rows = append(rows, AdminTeam{t.ID, t.Name, t.Members, t.Score, h.teamConn[t.ID] != nil})
+				rows = append(rows, AdminTeam{t.ID, t.Name, t.Slot, h.teamConn[t.ID] != nil})
 			}
-			sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+			sort.Slice(rows, func(i, j int) bool { return rows[i].Slot < rows[j].Slot })
 			b = enc("teams", rows)
 		}
 		h.send(c, b)
