@@ -266,6 +266,12 @@ func (h *Hub) adminMsg(m Msg) error {
 			return errors.New("nothing to advance")
 		}
 		return h.next()
+	case "end_game":
+		if h.phase == Lobby || h.phase == Ended {
+			return errors.New("no game in progress")
+		}
+		h.endGame()
+		return nil
 	case "judge":
 		return h.judge(d.Correct)
 	case "reopen_buzzer":
@@ -358,9 +364,7 @@ func (h *Hub) next() error {
 		if h.lastOrder == math.MinInt {
 			return errors.New("add at least one question first")
 		}
-		h.phase, h.cur = Ended, nil
-		h.saveGame(true)
-		h.pushState()
+		h.endGame()
 		return nil
 	}
 	if h.phase == Lobby {
@@ -372,6 +376,15 @@ func (h *Hub) next() error {
 	h.broadcast(enc("question", h.publicQuestion()))
 	h.pushState()
 	return nil
+}
+
+// endGame finishes the game now (also used when the questions run out): saves the result and shows final scores to everyone.
+func (h *Hub) endGame() {
+	h.stopTimer()
+	h.buzzed, h.queue, h.lastJudge = "", nil, nil
+	h.phase, h.cur = Ended, nil
+	h.saveGame(true)
+	h.pushState()
 }
 
 func (h *Hub) stopTimer() {

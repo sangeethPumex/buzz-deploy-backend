@@ -360,3 +360,33 @@ func TestLateBuzzesQueueInOrderAndPassNext(t *testing.T) {
 		t.Fatal("must stay judged after a correct answer")
 	}
 }
+
+func TestEndGameShowsFinalScoresToEveryone(t *testing.T) {
+	h, admin := newGame(t, 5, 10)
+	a, _ := joinTeam(t, h, "A")
+	send(h, admin, "end_game", nil) // lobby: rejected
+	if h.phaseNow() != Lobby {
+		t.Fatal("cannot end a game that has not started")
+	}
+	send(h, admin, "start", nil)
+	waitPhase(t, h, Armed)
+	send(h, a, "buzz", nil)
+	send(h, admin, "judge", map[string]any{"correct": true})
+	a.messages()
+	send(h, admin, "end_game", nil)
+	if h.phaseNow() != Ended {
+		t.Fatalf("want ENDED, got %s", h.phaseNow())
+	}
+	var st struct {
+		Phase      Phase
+		Scoreboard []ScoreRow
+	}
+	for _, m := range a.messages() {
+		if m.Type == "state" {
+			_ = json.Unmarshal(m.Data, &st)
+		}
+	}
+	if st.Phase != Ended || len(st.Scoreboard) != 1 || st.Scoreboard[0].Score != 10 {
+		t.Fatalf("team did not receive final state: %+v", st)
+	}
+}
