@@ -86,6 +86,16 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"token": tok})
 }
 
+// Logout expires the cookie (HttpOnly, so only the server can). The bearer token is dropped client-side.
+func (a *Auth) Logout(w http.ResponseWriter, _ *http.Request) {
+	c := &http.Cookie{Name: CookieName, Path: "/", MaxAge: -1, HttpOnly: true, Secure: true, SameSite: http.SameSiteNoneMode}
+	if a.insecure {
+		c.Secure, c.SameSite = false, http.SameSiteLaxMode
+	}
+	http.SetCookie(w, c)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *Auth) Valid(r *http.Request) bool {
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if tok == "" {
