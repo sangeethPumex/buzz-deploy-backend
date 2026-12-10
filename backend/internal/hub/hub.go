@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"quizbuzzer/internal/quiz"
 )
@@ -146,7 +147,7 @@ func (h *Hub) Handle(c *Client, raw []byte) {
 func (h *Hub) teamMsg(c *Client, m Msg) error {
 	switch m.Type {
 	case "buzz":
-		if c.teamID != "" {
+		if h.teams[c.teamID] != nil { // a removed team may still have a buzz in flight
 			h.buzz(c.teamID)
 		}
 	case "register":
@@ -237,7 +238,7 @@ func (h *Hub) freeSlot() int {
 
 func (h *Hub) register(c *Client, name string) error {
 	name = strings.Join(strings.Fields(name), " ")
-	if name == "" || len(name) > 40 {
+	if name == "" || utf8.RuneCountInString(name) > 40 {
 		return errors.New("team name must be 1-40 characters")
 	}
 	norm := quiz.NormName(name)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -255,4 +256,39 @@ func TestReconnectToken(t *testing.T) {
 	if bad.last(t).You != nil {
 		t.Fatal("invalid token must be treated as a new visitor")
 	}
+}
+
+func TestNameLengthCountsCharactersNotBytes(t *testing.T) {
+	h, _ := newHub(5)
+	mustJoin(t, h, strings.Repeat("க", 40)) // 120 bytes, 40 characters
+	mustJoin(t, h, strings.Repeat("a", 40))
+	for _, long := range []string{strings.Repeat("b", 41), strings.Repeat("ख", 41), ""} {
+		if _, _, err := join(t, h, long); err == nil {
+			t.Fatalf("%q must be rejected", long)
+		}
+	}
+}
+
+func TestLateBuzzFromRemovedTeamIsIgnored(t *testing.T) {
+	h, admin := newHub(3)
+	a, b := mustJoin(t, h, "A"), mustJoin(t, h, "B")
+	send(h, admin, "remove_team", map[string]any{"team_id": "team-1"})
+	send(h, a, "buzz", nil) // already in flight when the team was removed
+	send(h, b, "buzz", nil)
+	s := admin.last(t)
+	if len(s.Order) != 1 || s.Order[0].Pos != 1 {
+		t.Fatalf("ghost buzz in order: %+v", s.Order)
+	}
+}
+
+func TestRemoveAllTeams(t *testing.T) {
+	h, admin := newHub(5)
+	a, b := mustJoin(t, h, "A"), mustJoin(t, h, "B")
+	send(h, a, "buzz", nil)
+	send(h, admin, "remove_all_teams", nil)
+	s := admin.last(t)
+	if s.TeamCount != 0 || len(s.Order) != 0 || !a.closed.Load() || !b.closed.Load() {
+		t.Fatalf("remove all incomplete: %+v", s)
+	}
+	mustJoin(t, h, "A")
 }

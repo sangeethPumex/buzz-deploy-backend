@@ -73,10 +73,17 @@ var lookalike = map[rune]rune{'0': 'o', '1': 'l', 'i': 'l', '5': 's'}
 // so "Team A", "team a", "TEAMA" and "Team-A" are all the same name.
 func NormName(s string) string {
 	var b strings.Builder
+	keepMarks := false
 	for _, r := range strings.ToLower(s) {
+		// Outside Latin, combining marks are vowel signs: "कल" and "काला" are different names.
+		if keepMarks && unicode.IsMark(r) && !unicode.Is(unicode.Variation_Selector, r) {
+			b.WriteRune(r)
+			continue
+		}
 		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			continue
 		}
+		keepMarks = unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r)
 		if f, ok := lookalike[r]; ok {
 			r = f
 		}
